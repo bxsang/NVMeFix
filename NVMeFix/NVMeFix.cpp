@@ -13,6 +13,7 @@
 // WITHOUT WARRANTIES OR REPRESENTATIONS OF ANY KIND, EITHER EXPRESS OR IMPLIED.
 
 #include <IOKit/IOService.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -40,8 +41,8 @@ NVMeFixPlugin& NVMeFixPlugin::globalPlugin() {
  * This may be invoked before or after we get IOBSD mount notification, so in the both functions we
  * attempt to solve symbols and handle the controllers.
  */
-void NVMeFixPlugin::processKext(void* that, KernelPatcher& patcher, size_t index, mach_vm_address_t,
-								size_t) {
+void NVMeFixPlugin::processKext(void* that, KernelPatcher& patcher, size_t index, mach_vm_address_t address,
+								size_t size) {
 	auto plugin = static_cast<NVMeFixPlugin*>(that);
 	assert(plugin);
 
@@ -50,13 +51,13 @@ void NVMeFixPlugin::processKext(void* that, KernelPatcher& patcher, size_t index
 
 	DBGLOG(Log::Plugin, "processKext %s", plugin->kextInfo.id);
 
-	if (plugin->solveSymbols(patcher)) {
+	if (plugin->solveSymbols(patcher, address, size)) {
 		atomic_store_explicit(&plugin->solvedSymbols, true, memory_order_release);
 		plugin->handleControllers();
 	}
 }
 
-bool NVMeFixPlugin::solveSymbols(KernelPatcher& kp) {
+bool NVMeFixPlugin::solveSymbols(KernelPatcher& kp, mach_vm_address_t address, size_t size) {
 	auto idx = plugin.kextInfo.loadIndex;
 	bool res = true;
 	res &= (kextFuncs.IONVMeController.IssueIdentifyCommandNew.solve(kp, idx) ||
@@ -93,7 +94,103 @@ bool NVMeFixPlugin::solveSymbols(KernelPatcher& kp) {
 	res &= PM.solveSymbols(kp);
 	if (!res)
 		DBGLOG(Log::Plugin, "Failed to solve symbols");
+
+	auto readRegAddr = kp.solveSymbol(idx, "__ZN16IONVMeController14ReadRegister32Ej");
+	if (readRegAddr)
+		fnReadRegister32 = reinterpret_cast<uint32_t (*)(IOService*, uint32_t)>(readRegAddr);
+	else
+		kp.clearError();
+
+	auto getPolledAddr = kp.solveSymbol(idx, "__ZN16IONVMeController18GetPreventPolledIOEv");
+	if (getPolledAddr)
+		fnGetPreventPolledIO = reinterpret_cast<bool (*)(IOService*)>(getPolledAddr);
+	else
+		kp.clearError();
+
+	auto setPolledAddr = kp.solveSymbol(idx, "__ZN16IONVMeController18SetPreventPolledIOEb");
+	if (setPolledAddr)
+		fnSetPreventPolledIO = reinterpret_cast<void (*)(IOService*, bool)>(setPolledAddr);
+	else
+		kp.clearError();
+
+	KernelPatcher::RouteRequest enableReq(
+		"__ZN16IONVMeController16EnableControllerEv",
+		wrapEnableController,
+		orgEnableController
+	);
+	if (!kp.routeMultiple(idx, &enableReq, 1, address, size)) {
+		SYSLOG(Log::Plugin, "Optional route for EnableController failed");
+		kp.clearError();
+	} else {
+		SYSLOG(Log::Plugin, "Routed IONVMeController::EnableController for wake reset retry");
+	}
+
 	return res;
+}
+
+IOReturn NVMeFixPlugin::wrapEnableController(IOService* that) {
+	auto& self = globalPlugin();
+	auto org = reinterpret_cast<IOReturn (*)(IOService*)>(self.orgEnableController);
+	if (!that || !org)
+		return org ? org(that) : kIOReturnError;
+
+	bool isTarget = !that->metaCast("AppleNVMeController");
+	uint32_t vendor = 0, device = 0;
+	if (isTarget) {
+		propertyFromParent(that, "vendor-id", vendor);
+		propertyFromParent(that, "device-id", device);
+		isTarget = (vendor == 0x15b7);
+	}
+
+	bool prevPreventPolled = (isTarget && self.fnGetPreventPolledIO) ? self.fnGetPreventPolledIO(that) : false;
+	uint32_t cstsInitial = (isTarget && self.fnReadRegister32) ? self.fnReadRegister32(that, 0x1C) : 0;
+
+	IOReturn ret = org(that);
+	if (!isTarget)
+		return ret;
+
+	that->setProperty("NVMeFixEnableHookActive", true);
+
+	if (ret != kIOReturnDeviceError)
+		return ret;
+
+	uint32_t cstsAfterFail = self.fnReadRegister32 ? self.fnReadRegister32(that, 0x1C) : 0;
+	SYSLOG(Log::Plugin, "EnableController failed on VID=0x%x DID=0x%x ret=0x%x CSTS_init=0x%x CSTS_post=0x%x",
+		   vendor, device, static_cast<unsigned>(ret), cstsInitial, cstsAfterFail);
+
+	static constexpr uint32_t kRetryDelaysMs[] = { 50, 100, 250, 500 };
+	uint32_t tries = 1;
+	uint32_t cstsLast = cstsAfterFail;
+
+	for (uint32_t delayMs : kRetryDelaysMs) {
+		IOSleep(delayMs);
+		tries++;
+		cstsLast = self.fnReadRegister32 ? self.fnReadRegister32(that, 0x1C) : 0;
+		ret = org(that);
+		SYSLOG(Log::Plugin, "EnableController retry #%u after %ums CSTS=0x%x ret=0x%x",
+			   tries - 1, delayMs, cstsLast, static_cast<unsigned>(ret));
+		if (ret != kIOReturnDeviceError)
+			break;
+	}
+
+	self.retryEpisodes++;
+	if (ret == kIOReturnSuccess) {
+		self.retryRecovered++;
+		if (self.fnSetPreventPolledIO)
+			self.fnSetPreventPolledIO(that, prevPreventPolled);
+		SYSLOG(Log::Plugin, "EnableController recovered on try %u (episodes=%u recovered=%u)",
+			   tries, self.retryEpisodes, self.retryRecovered);
+	}
+
+	that->setProperty("NVMeFixWakeRetryEpisodes", static_cast<uint64_t>(self.retryEpisodes), 32);
+	that->setProperty("NVMeFixWakeRetryRecovered", static_cast<uint64_t>(self.retryRecovered), 32);
+	that->setProperty("NVMeFixWakeRetryLastTries", static_cast<uint64_t>(tries), 32);
+	that->setProperty("NVMeFixWakeRetryLastCSTSInit", static_cast<uint64_t>(cstsInitial), 32);
+	that->setProperty("NVMeFixWakeRetryLastCSTSPost", static_cast<uint64_t>(cstsAfterFail), 32);
+	that->setProperty("NVMeFixWakeRetryLastCSTSRetry", static_cast<uint64_t>(cstsLast), 32);
+	that->setProperty("NVMeFixWakeRetryLastStatus", static_cast<uint64_t>(static_cast<uint32_t>(ret)), 32);
+
+	return ret;
 }
 
 /**

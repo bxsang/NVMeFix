@@ -43,7 +43,15 @@ private:
 	static void processKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t);
 	static bool matchingNotificationHandler(void*, void*, IOService*, IONotifier*);
 	static bool terminatedNotificationHandler(void*, void*, IOService*, IONotifier*);
-	bool solveSymbols(KernelPatcher& kp);
+	bool solveSymbols(KernelPatcher& kp, mach_vm_address_t address, size_t size);
+
+	mach_vm_address_t orgEnableController {0};
+	uint32_t (*fnReadRegister32)(IOService*, uint32_t) {nullptr};
+	bool (*fnGetPreventPolledIO)(IOService*) {nullptr};
+	void (*fnSetPreventPolledIO)(IOService*, bool) {nullptr};
+	uint32_t retryEpisodes {0};
+	uint32_t retryRecovered {0};
+	static IOReturn wrapEnableController(IOService* that);
 
 	atomic_bool solvedSymbols = false;
 
